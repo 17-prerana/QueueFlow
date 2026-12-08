@@ -1,0 +1,16 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+test
+tests
+coverage
+*.log
+Dockerfile*
+docker-compose*.yml
+README*
+.agents
+.codex
