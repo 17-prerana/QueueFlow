@@ -69,7 +69,7 @@ Unknown job names fail with a `No handler registered` error. The built-in `send-
 - Ownership checks when completing, retrying, or failing a job.
 - Graceful shutdown that drains in-flight work.
 - Docker production image and Docker Compose deployment.
-- Startup migration using `migrations/001_create_jobs.sql`.
+- Ordered startup migrations, currently `migrations/001_create_jobs.sql` and `migrations/002_operational_features.sql`.
 - Unit and PostgreSQL integration test coverage.
 
 ## Prerequisites
@@ -158,6 +158,9 @@ The repository includes [.env.example](.env.example) with non-secret local-devel
 | `DATABASE_URL` | PostgreSQL connection string used by QueueFlow |
 | `PORT` | HTTP port; defaults to `3000` |
 | `HOST` | HTTP bind address; defaults to `0.0.0.0` in the server entrypoint |
+| `WORKER_CONCURRENCY` | Maximum jobs processed concurrently; defaults to `4` |
+| `RATE_LIMIT_MAX` | Requests allowed per client per rate window; defaults to `100` |
+| `RATE_LIMIT_WINDOW_MS` | Rate-limit window in milliseconds; defaults to `60000` |
 
 `DATABASE_URL` is required when the application creates its PostgreSQL store. `PORT` defaults to `3000` and must be an integer from 1 through 65535 when supplied. `HOST` defaults to `0.0.0.0` and must be non-empty when supplied. QueueFlow validates these values before starting the production worker or HTTP server. Inside Compose, `DATABASE_URL` uses the service hostname `postgres`; for a locally running Node process, it normally uses `localhost`.
 
@@ -295,6 +298,14 @@ curl "http://localhost:3000/jobs?status=failed&limit=20"
 
 Internal scheduling and lease fields are intentionally not exposed by the REST responses.
 
+### Additional operational endpoints
+
+- `POST /jobs/:id/cancel` safely cancels queued or processing work. Completion is guarded by job state, so a cancellation race cannot turn the job back into `completed`.
+- `GET /jobs/dead-letter` lists jobs that exhausted their retry attempts. These jobs retain `status: "failed"` for compatibility and include `deadLetteredAt`.
+- `GET /metrics` returns in-process worker counters such as submitted, claimed, completed, retried, failed, cancelled, dead-lettered, active, and worker-error counts.
+
+`GET /ready` checks PostgreSQL connectivity and returns `503` with `DATABASE_NOT_READY` when the database is unavailable. Responses include a request ID; clients may provide one through the `x-request-id` header.
+
 ## Verification commands
 
 Run the complete test command:
@@ -307,6 +318,9 @@ The PostgreSQL integration tests run when `DATABASE_URL` is set; otherwise they 
 
 ```powershell
 $env:DATABASE_URL = "postgres://queueflow:change-me-local@localhost:5432/queueflow"
+$env:WORKER_CONCURRENCY = "4"
+$env:RATE_LIMIT_MAX = "100"
+$env:RATE_LIMIT_WINDOW_MS = "60000"
 npm.cmd test
 ```
 
