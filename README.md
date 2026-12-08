@@ -159,7 +159,7 @@ The repository includes [.env.example](.env.example) with non-secret local-devel
 | `PORT` | HTTP port; defaults to `3000` |
 | `HOST` | HTTP bind address; defaults to `0.0.0.0` in the server entrypoint |
 
-Inside Compose, `DATABASE_URL` uses the service hostname `postgres`. For a locally running Node process, it normally uses `localhost`.
+`DATABASE_URL` is required when the application creates its PostgreSQL store. `PORT` defaults to `3000` and must be an integer from 1 through 65535 when supplied. `HOST` defaults to `0.0.0.0` and must be non-empty when supplied. QueueFlow validates these values before starting the production worker or HTTP server. Inside Compose, `DATABASE_URL` uses the service hostname `postgres`; for a locally running Node process, it normally uses `localhost`.
 
 ## REST API
 

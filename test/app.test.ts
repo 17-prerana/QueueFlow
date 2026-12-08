@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildApp, type Job, type JobStore } from "../server.js";
+import { buildApp, loadConfig, type Job, type JobStore } from "../server.js";
 
 class TestJobStore implements JobStore {
   private readonly jobs = new Map<string, Job>();
@@ -59,6 +59,36 @@ function testApp() {
     retryBaseDelayMs: 1,
   });
 }
+
+test("accepts valid configuration and applies defaults", () => {
+  assert.deepEqual(loadConfig({ DATABASE_URL: "postgres://queueflow:secret@localhost:5432/queueflow" }), {
+    databaseUrl: "postgres://queueflow:secret@localhost:5432/queueflow",
+    port: 3000,
+    host: "0.0.0.0",
+  });
+});
+
+test("rejects missing required configuration", () => {
+  assert.throws(() => loadConfig({ PORT: "3000", HOST: "0.0.0.0" }), /DATABASE_URL is required/);
+});
+
+test("rejects invalid port values", () => {
+  for (const port of ["0", "65536", "3000.5", "http", ""]) {
+    assert.throws(
+      () => loadConfig({ DATABASE_URL: "postgres://localhost/queueflow", PORT: port }),
+      /PORT must be an integer between 1 and 65535/,
+    );
+  }
+});
+
+test("rejects malformed database URLs without exposing credentials", () => {
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: "http://queueflow:secret@localhost/queueflow" }),
+    (error: unknown) => error instanceof Error
+      && /DATABASE_URL must be a valid PostgreSQL connection string/.test(error.message)
+      && !error.message.includes("secret"),
+  );
+});
 
 test("submits a job and exposes it by id", async t => {
   const { app, queue } = testApp(); t.after(async () => { queue.stop(); await queue.drain(); await app.close(); });

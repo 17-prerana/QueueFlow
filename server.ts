@@ -20,6 +20,42 @@ export type Job = {
 export type JobHandler = (job: Job) => Promise<void>;
 export type HandlerRegistry = Readonly<Record<string, JobHandler>>;
 
+export type AppConfig = {
+  databaseUrl: string;
+  port: number;
+  host: string;
+};
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (!databaseUrl) {
+    throw new Error("Configuration error: DATABASE_URL is required and must be a PostgreSQL connection string");
+  }
+
+  try {
+    const parsed = new URL(databaseUrl);
+    if (!["postgres:", "postgresql:"].includes(parsed.protocol) || !parsed.hostname) throw new Error();
+  } catch {
+    throw new Error("Configuration error: DATABASE_URL must be a valid PostgreSQL connection string");
+  }
+
+  const rawPort = env.PORT === undefined ? "3000" : env.PORT.trim();
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error("Configuration error: PORT must be an integer between 1 and 65535");
+  }
+  const port = Number(rawPort);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Configuration error: PORT must be an integer between 1 and 65535");
+  }
+
+  const host = env.HOST === undefined ? "0.0.0.0" : env.HOST.trim();
+  if (!host) {
+    throw new Error("Configuration error: HOST must be a non-empty host name or address");
+  }
+
+  return { databaseUrl, port, host };
+}
+
 const defaultHandlers: HandlerRegistry = {
   "send-email": async (job) => {
     const payload = job.payload;
@@ -300,6 +336,7 @@ class Worker {
 type CreateJobBody = { name?: unknown; payload?: unknown; maxAttempts?: unknown };
 type BuildAppOptions = {
   store?: JobStore;
+  databaseUrl?: string;
   handlers?: HandlerRegistry;
   workerId?: string;
   concurrency?: number;
@@ -313,7 +350,7 @@ function publicJob(job: Job): Omit<Job, "availableAt"> {
 }
 
 export function buildApp(options: BuildAppOptions = {}): { app: FastifyInstance; queue: Worker } {
-  const store = options.store ?? createPostgresJobStore(process.env.DATABASE_URL ?? "postgres://localhost/queueflow");
+  const store = options.store ?? createPostgresJobStore(options.databaseUrl ?? loadConfig().databaseUrl);
   const queue = new Worker(
     store,
     options.handlers ?? defaultHandlers,
@@ -356,10 +393,10 @@ export function buildApp(options: BuildAppOptions = {}): { app: FastifyInstance;
 }
 
 async function start(): Promise<void> {
-  const { app, queue } = buildApp();
-  const port = Number(process.env.PORT ?? 3000);
-  await app.listen({ port, host: process.env.HOST ?? "0.0.0.0" });
-  app.log.info(`QueueFlow running on port ${port}`);
+  const config = loadConfig();
+  const { app, queue } = buildApp({ databaseUrl: config.databaseUrl });
+  await app.listen({ port: config.port, host: config.host });
+  app.log.info(`QueueFlow running on port ${config.port}`);
   const shutdown = async () => { queue.stop(); await queue.drain(); await queue.close(); await app.close(); };
   process.once("SIGTERM", () => void shutdown());
   process.once("SIGINT", () => void shutdown());
