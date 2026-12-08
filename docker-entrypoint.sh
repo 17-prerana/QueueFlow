@@ -7,7 +7,14 @@ const { Client } = require("pg");
 
 const client = new Client({ connectionString: process.env.DATABASE_URL });
 client.connect()
-  .then(() => client.query(fs.readFileSync("/app/migrations/001_create_jobs.sql", "utf8")))
+  .then(async () => {
+    const migrations = fs.readdirSync("/app/migrations")
+      .filter((file) => file.endsWith(".sql"))
+      .sort();
+    for (const migration of migrations) {
+      await client.query(fs.readFileSync(`/app/migrations/${migration}`, "utf8"));
+    }
+  })
   .then(() => client.end())
   .catch(async (error) => {
     console.error("Database migration failed:", error);

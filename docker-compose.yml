@@ -23,6 +23,9 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-queueflow}:${POSTGRES_PASSWORD:-change-me-local}@postgres:5432/${POSTGRES_DB:-queueflow}
       HOST: 0.0.0.0
       PORT: 3000
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-100}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
     depends_on:
       postgres:
         condition: service_healthy
