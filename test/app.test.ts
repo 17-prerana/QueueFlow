@@ -5,15 +5,25 @@ import { buildApp, loadConfig, type Job, type JobStore } from "../server.js";
 class TestJobStore implements JobStore {
   private readonly jobs = new Map<string, Job>();
   readonly retrySchedules: Array<{ attempts: number; availableAt: number; delayMs: number }> = [];
+  constructor(private readonly readyValue = true) {}
 
   async create(job: Job): Promise<void> { this.jobs.set(job.id, { ...job }); }
   async get(id: string): Promise<Job | undefined> { const job = this.jobs.get(id); return job && { ...job }; }
-  async list(status: Job["status"] | undefined, limit: number): Promise<Job[]> {
-    return [...this.jobs.values()]
+  async list(status: Job["status"] | undefined, limit: number, offset = 0, name?: string, deadLettered?: boolean): Promise<{ jobs: Job[]; total: number }> {
+    const filtered = [...this.jobs.values()]
       .filter((job) => !status || job.status === status)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit)
+      .filter((job) => !name || job.name === name)
+      .filter((job) => deadLettered === undefined || Boolean(job.deadLetteredAt) === deadLettered)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const jobs = filtered
+      
+      
+      
+      
+      
+      .slice(offset, offset + limit)
       .map((job) => ({ ...job }));
+    return { jobs, total: filtered.length };
   }
   async claim(limit: number): Promise<Job[]> {
     const jobs = [...this.jobs.values()]
@@ -27,11 +37,13 @@ class TestJobStore implements JobStore {
       });
     return jobs;
   }
-  async complete(job: Job): Promise<void> {
+  async complete(job: Job): Promise<boolean> {
     const stored = this.jobs.get(job.id)!;
+    if (stored.status !== "processing") return false;
     stored.status = "completed";
     stored.completedAt = new Date().toISOString();
     stored.lastError = undefined;
+    return true;
   }
   async retry(job: Job, availableAt: Date): Promise<void> {
     const stored = this.jobs.get(job.id)!;
@@ -44,12 +56,22 @@ class TestJobStore implements JobStore {
       delayMs: availableAt.getTime() - Date.now(),
     });
   }
-  async fail(job: Job): Promise<void> {
+  async fail(job: Job, _workerId?: string, deadLettered = false): Promise<void> {
     const stored = this.jobs.get(job.id)!;
+    if (stored.status !== "processing") return;
     stored.status = "failed";
     stored.failedAt = new Date().toISOString();
     stored.lastError = job.lastError;
+    if (deadLettered) stored.deadLetteredAt = new Date().toISOString();
   }
+  async cancel(id: string): Promise<Job | undefined> {
+    const stored = this.jobs.get(id);
+    if (!stored || !["queued", "processing"].includes(stored.status)) return undefined;
+    stored.status = "cancelled";
+    stored.cancelledAt = new Date().toISOString();
+    return { ...stored };
+  }
+  async ready(): Promise<boolean> { return this.readyValue; }
   async close(): Promise<void> {}
 }
 
@@ -65,6 +87,9 @@ test("accepts valid configuration and applies defaults", () => {
     databaseUrl: "postgres://queueflow:secret@localhost:5432/queueflow",
     port: 3000,
     host: "0.0.0.0",
+    workerConcurrency: 4,
+    rateLimitMax: 100,
+    rateLimitWindowMs: 60_000,
   });
 });
 
@@ -153,6 +178,64 @@ test("eventually fails after maxAttempts and preserves the last error", async t 
   assert.equal(job.lastError, "permanent failure");
 });
 
+test("adds request IDs, consistent errors, metrics, and pagination", async t => {
+  const { app, queue } = testApp(); t.after(async () => { queue.stop(); await queue.drain(); await app.close(); });
+  const invalid = await app.inject({ method: "POST", url: "/jobs", headers: { "x-request-id": "request-test-1" }, payload: {} });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.headers["x-request-id"], "request-test-1");
+  assert.deepEqual(invalid.json().error, { code: "INVALID_JOB", message: "Job name is required", requestId: "request-test-1" });
+
+  await app.inject({ method: "POST", url: "/jobs", payload: { name: "page-job-1" } });
+  await app.inject({ method: "POST", url: "/jobs", payload: { name: "page-job-2" } });
+  await queue.drain();
+  const page = await app.inject({ method: "GET", url: "/jobs?status=failed&page=2&limit=1" });
+  assert.equal(page.statusCode, 200);
+  assert.equal(page.json().page, 2);
+  assert.equal(page.json().pageSize, 1);
+  assert.equal(page.json().total, 2);
+  const metrics = await app.inject({ method: "GET", url: "/metrics" });
+  assert.equal(metrics.statusCode, 200);
+  assert.ok(metrics.json().submitted >= 2);
+});
+
+test("reports database-aware readiness", async t => {
+  const { app, queue } = buildApp({ store: new TestJobStore(false) });
+  t.after(async () => { queue.stop(); await queue.drain(); await app.close(); });
+  const response = await app.inject({ method: "GET", url: "/ready" });
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.json().error.code, "DATABASE_NOT_READY");
+});
+
+test("cancellation wins a race with an in-flight completion", async t => {
+  const store = new TestJobStore();
+  let started!: () => void;
+  let release!: () => void;
+  const startedPromise = new Promise<void>((resolve) => { started = resolve; });
+  const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+  const { app, queue } = buildApp({
+    store,
+    handlers: { "slow-job": async () => { started(); await releasePromise; } },
+  });
+  t.after(async () => { queue.stop(); release(); await queue.drain(); await app.close(); });
+  const create = await app.inject({ method: "POST", url: "/jobs", payload: { name: "slow-job" } });
+  await startedPromise;
+  const cancelled = await app.inject({ method: "POST", url: `/jobs/${create.json().job.id}/cancel` });
+  assert.equal(cancelled.statusCode, 200);
+  release();
+  await queue.drain();
+  const result = await app.inject({ method: "GET", url: `/jobs/${create.json().job.id}` });
+  assert.equal(result.json().job.status, "cancelled");
+});
+
+test("rate limits requests without leaking details", async t => {
+  const { app, queue } = buildApp({ store: new TestJobStore(), rateLimitMax: 1, rateLimitWindowMs: 60_000 });
+  t.after(async () => { queue.stop(); await queue.drain(); await app.close(); });
+  assert.equal((await app.inject({ method: "GET", url: "/health" })).statusCode, 200);
+  const limited = await app.inject({ method: "GET", url: "/health" });
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.json().error.code, "RATE_LIMITED");
+});
+
 test("a delayed retry does not block another eligible job", async t => {
   const store = new TestJobStore();
   let retryAttempts = 0;
@@ -226,6 +309,6 @@ test("requeues an in-flight failure during shutdown", async t => {
   await queue.drain();
 
   const queued = await store.list("queued", 10);
-  assert.equal(queued.length, 1);
-  assert.equal(queued[0].lastError, "temporary failure");
+  assert.equal(queued.jobs.length, 1);
+  assert.equal(queued.jobs[0].lastError, "temporary failure");
 });

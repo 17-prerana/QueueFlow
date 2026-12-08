@@ -13,7 +13,9 @@ async function setupDatabase(): Promise<void> {
   const { Pool } = require("pg") as { Pool: new (options: { connectionString: string }) => TestPool };
   const dbPool = new Pool({ connectionString: databaseUrl });
   pool = dbPool;
-  await dbPool.query(await readFile("migrations/001_create_jobs.sql", "utf8"));
+  for (const migration of ["001_create_jobs.sql", "002_operational_features.sql"]) {
+    await dbPool.query(await readFile(`migrations/${migration}`, "utf8"));
+  }
   await dbPool.query("DELETE FROM jobs");
 }
 
@@ -70,6 +72,21 @@ test("persists failed retry attempts and the final error in PostgreSQL", { skip:
   assert.equal(job.status, "failed");
   assert.equal(job.attempts, 3);
   assert.equal(job.lastError, "database retry failure");
+  assert.ok(job.deadLetteredAt);
+});
+
+test("persists cancellation and excludes cancelled jobs from claims", { skip: !integrationEnabled }, async (t: TestContext) => {
+  const store = createPostgresJobStore(databaseUrl!);
+  const { app, queue } = buildApp({ store, handlers: { "cancel-job": async () => {} } });
+  t.after(async () => { queue.stop(); await queue.drain(); await queue.close(); await app.close(); });
+  queue.stop();
+  const response = await app.inject({ method: "POST", url: "/jobs", payload: { name: "cancel-job" } });
+  const id = response.json().job.id;
+  const cancelled = await app.inject({ method: "POST", url: `/jobs/${id}/cancel` });
+  assert.equal(cancelled.statusCode, 200);
+  assert.equal(cancelled.json().job.status, "cancelled");
+  assert.ok(cancelled.json().job.cancelledAt);
+  assert.equal((await app.inject({ method: "GET", url: `/jobs/${id}` })).json().job.status, "cancelled");
 });
 
 test("recovers a processing job whose lease has expired", { skip: !integrationEnabled }, async (t: TestContext) => {
